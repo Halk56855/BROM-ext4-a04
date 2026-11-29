@@ -105,7 +105,7 @@ jobs:
         run: |
           set -e
           git clone --depth 1 https://github.com/topjohnwu/samloader-rs.git /tmp/samloader-rs
-          cargo install --path /tmp/samloader-rs --package samloader --locked
+          cargo install --path /tmp/samloader-rs/samloader --locked || cargo install --path /tmp/samloader-rs --workspace --locked
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           samloader --version || true
 
