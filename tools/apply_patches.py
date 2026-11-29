@@ -111,6 +111,52 @@ def replace_zip(archive: Path, patch_dir: Path, key: dict) -> None:
             log(f"signed {archive}")
 
 
+def _apply_patch_fallback(spec: Path, target: Path) -> bool:
+    """Fallback for unified diffs when context lines shift across firmware builds.
+
+    For key=value property files (like build.prop), updates/appends '+' lines
+    that define new/changed keys without touching unrelated lines.
+    """
+    added_kv = []
+    for line in spec.read_text(errors="replace").splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            body = line[1:]
+            if "=" in body and not body.lstrip().startswith("#"):
+                k, v = body.split("=", 1)
+                added_kv.append((k.strip(), v))
+
+    if not added_kv or not target.is_file():
+        return False
+
+    lines = target.read_text(errors="replace").splitlines()
+    for key, val in added_kv:
+        replaced = False
+        new_lines = []
+        for ln in lines:
+            if "=" in ln and not ln.lstrip().startswith("#"):
+                lk = ln.split("=", 1)[0].strip()
+                if lk == key:
+                    if not replaced:
+                        new_lines.append(f"{key}={val}")
+                        replaced = True
+                    continue
+            new_lines.append(ln)
+        if not replaced:
+            new_lines.append(f"{key}={val}")
+        lines = new_lines
+
+    target.write_text("\n".join(lines) + "\n")
+    rej = Path(str(target) + ".rej")
+    if rej.is_file():
+        rej.unlink()
+    log(f"applied key=value fallback for {rel_name(target)}")
+    return True
+
+
+def rel_name(path: Path) -> str:
+    return str(path)
+
+
 def apply_edits(port: Path, patches: Path) -> None:
     """Apply small text edits instead of storing whole files.
 
@@ -148,7 +194,8 @@ def apply_edits(port: Path, patches: Path) -> None:
                 if rej.is_file():
                     log(f"REJECTED hunk in {rej}:")
                     print(rej.read_text(errors="replace"), flush=True)
-                raise
+                if not _apply_patch_fallback(spec, target):
+                    raise
             count += 1
     log(f"applied {count} text edits")
 
