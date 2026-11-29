@@ -20,6 +20,16 @@ on:
         options:
           - ext4
           - erofs
+      a04_csc:
+        description: CSC region for SM-A045F (e.g. INS, ACR, XSG)
+        required: false
+        type: string
+        default: INS
+      a04_imei:
+        description: IMEI/Serial (8 or 15 digits) for SM-A045F if required by samloader
+        required: false
+        type: string
+        default: ""
       publish:
         description: Upload the zip to Hugging Face after building
         type: boolean
@@ -30,11 +40,10 @@ permissions:
 
 jobs:
   build:
-    # A full build needs ~45 GB+ of peak disk (especially with ext4 images,
-    # unpacked trees, the composed port, and the images + zip). Use a
-    # self-hosted runner or a larger GitHub runner:
+    # A full build needs ~45 GB+ of peak disk (unpacked trees, super.img,
+    # ext4/erofs images, and zip). Use a self-hosted runner or larger runner:
     #   runs-on: [self-hosted, linux, x64]
-    #   runs-on: ubuntu-22.04-16core   # GitHub larger runner (paid)
+    #   runs-on: ubuntu-22.04-16core
     runs-on: ubuntu-latest
 
     steps:
@@ -54,10 +63,11 @@ jobs:
 
       - name: Install host dependencies
         run: |
+          set -e
           sudo apt-get update
-          sudo apt-get install -y fakeroot zstd zip unzip curl lz4 \
-              openjdk-17-jdk-headless e2fsprogs android-sdk-libsparse-utils
-          # إذا اخترت erofs يدوياً، يمكنك تثبيت erofs-utils أو الاعتماد على bin/mkfs.erofs
+          sudo apt-get install -y fakeroot zstd zip unzip curl lz4 tar \
+              openjdk-17-jdk-headless e2fsprogs android-sdk-libsparse-utils \
+              build-essential pkg-config libssl-dev
           if [ "${{ inputs.filesystem }}" = "erofs" ]; then
             sudo apt-get install -y erofs-utils || true
           fi
@@ -75,23 +85,125 @@ jobs:
             --sdk_root="$HOME/android-sdk" "build-tools;$BT" >/dev/null
           echo "$HOME/android-sdk/build-tools/$BT" >> "$GITHUB_PATH"
 
-      - name: Download firmware (supers)
+      - name: Install samloader (Rust)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo and build samloader
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build samloader-rs
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/topjohnwu/samloader-rs.git /tmp/samloader-rs
+          cargo install --path /tmp/samloader-rs --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          samloader --version || true
+
+      - name: Download firmware and prepare supers
         env:
           DONOR_SUPER_URL: ${{ secrets.DONOR_SUPER_URL }}
           STOCK_A04_SUPER_URL: ${{ secrets.STOCK_A04_SUPER_URL }}
           STOCK_A04E_VENDOR_URL: ${{ secrets.STOCK_A04E_VENDOR_URL }}
+          A04_CSC: ${{ inputs.a04_csc }}
+          A04_IMEI: ${{ inputs.a04_imei }}
         run: |
           set -e
-          mkdir -p donor stock/target/a04 stock/target/a04e
+          mkdir -p donor stock/target/a04 stock/target/a04e /tmp/fw_work
+
+          extract_super_from_tar_dir() {
+            local work_dir="$1"
+            local out_img="$2"
+
+            # فك ضغط أي ملفات zip إن وجدت
+            for z in "$work_dir"/*.zip; do
+              [ -f "$z" ] && unzip -qo "$z" -d "$work_dir" && rm -f "$z"
+            done
+
+            # البحث عن ملف AP_*.tar.md5 أو AP_*.tar
+            local ap_file
+            ap_file=$(find "$work_dir" -maxdepth 2 -name "AP_*.tar*" | head -n 1)
+            if [ -z "$ap_file" ]; then
+              echo "ERROR: AP archive not found in $work_dir"
+              ls -la "$work_dir"
+              exit 1
+            fi
+
+            local ap_clean="$work_dir/AP_clean.tar"
+            cp "$ap_file" "$ap_clean"
+            mkdir -p "$work_dir/ap_extracted"
+            tar -xf "$ap_clean" -C "$work_dir/ap_extracted"
+            rm -f "$ap_file" "$ap_clean"
+
+            # استخراج super.img أو super.img.lz4 أو أجزاء super.img.*
+            local lz4_super
+            lz4_super=$(find "$work_dir/ap_extracted" -name "super.img.lz4" | head -n 1)
+            local raw_super
+            raw_super=$(find "$work_dir/ap_extracted" -name "super.img" | head -n 1)
+
+            local tmp_super="$work_dir/super_raw.img"
+            if [ -n "$lz4_super" ]; then
+              lz4 -df "$lz4_super" "$tmp_super"
+            elif [ -n "$raw_super" ]; then
+              cp "$raw_super" "$tmp_super"
+            else
+              # في حال كان super مقسماً إلى أجزاء
+              local parts
+              parts=$(find "$work_dir/ap_extracted" -name "super.img.*" ! -name "*.lz4" | sort)
+              if [ -n "$parts" ]; then
+                cat $parts > "$tmp_super"
+              else
+                echo "ERROR: super image not found inside AP archive!"
+                ls -la "$work_dir/ap_extracted"
+                exit 1
+              fi
+            fi
+
+            # تحويل من sparse إلى raw إذا كانت الصورة sparse
+            if file "$tmp_super" | grep -qi "Android sparse image"; then
+              simg2img "$tmp_super" "$out_img"
+            else
+              mv "$tmp_super" "$out_img"
+            fi
+
+            rm -rf "$work_dir/ap_extracted"
+          }
+
+          # 1) Donor super.img
           if [ -n "$DONOR_SUPER_URL" ]; then
             curl -L --fail -o donor/super.img "$DONOR_SUPER_URL"
+          else
+            echo "ERROR: DONOR_SUPER_URL secret is missing (required by run.sh)."
+            exit 1
           fi
-          if [ -n "$STOCK_A04_SUPER_URL" ]; then
-            curl -L --fail -o stock/target/a04/super.img "$STOCK_A04_SUPER_URL"
+
+          # 2) Stock A04 super.img via samloader (or fallback URL if set)
+          if [ "${{ inputs.device }}" = "a04" ] || [ "${{ inputs.device }}" = "all" ]; then
+            if [ -n "$STOCK_A04_SUPER_URL" ]; then
+              curl -L --fail -o stock/target/a04/super.img "$STOCK_A04_SUPER_URL"
+            else
+              CSC="${A04_CSC:-INS}"
+              mkdir -p /tmp/fw_work/a04
+              echo "Fetching latest firmware for SM-A045F ($CSC) via samloader..."
+              if [ -n "$A04_IMEI" ]; then
+                FW_VER=$(samloader -m SM-A045F -r "$CSC" -i "$A04_IMEI" checkupdate)
+                samloader -m SM-A045F -r "$CSC" -i "$A04_IMEI" download -v "$FW_VER" -O /tmp/fw_work/a04
+              else
+                FW_VER=$(samloader -m SM-A045F -r "$CSC" checkupdate)
+                samloader -m SM-A045F -r "$CSC" download -v "$FW_VER" -O /tmp/fw_work/a04
+              fi
+              extract_super_from_tar_dir "/tmp/fw_work/a04" "stock/target/a04/super.img"
+              rm -rf /tmp/fw_work/a04
+            fi
           fi
-          if [ -n "$STOCK_A04E_VENDOR_URL" ]; then
-            curl -L --fail -o stock/target/a04e/vendor.img "$STOCK_A04E_VENDOR_URL"
+
+          # 3) Stock A04e vendor.img (if needed)
+          if [ "${{ inputs.device }}" = "a04e" ] || [ "${{ inputs.device }}" = "all" ]; then
+            if [ -n "$STOCK_A04E_VENDOR_URL" ]; then
+              curl -L --fail -o stock/target/a04e/vendor.img "$STOCK_A04E_VENDOR_URL"
+            fi
           fi
+
+          rm -rf /tmp/fw_work
           ls -lh donor stock/target/a04 stock/target/a04e
 
       - name: Build
