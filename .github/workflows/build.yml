@@ -20,13 +20,23 @@ on:
         options:
           - ext4
           - erofs
+      donor_model:
+        description: Donor model (Galaxy A05s = SM-A057F)
+        required: false
+        type: string
+        default: SM-A057F
+      donor_csc:
+        description: CSC region for Donor (e.g. INS, XSG)
+        required: false
+        type: string
+        default: INS
       a04_csc:
         description: CSC region for SM-A045F (e.g. INS, ACR, XSG)
         required: false
         type: string
         default: INS
-      a04_imei:
-        description: IMEI/Serial (8 or 15 digits) for SM-A045F if required by samloader
+      fw_imei:
+        description: IMEI/Serial (8 or 15 digits) if required by samloader
         required: false
         type: string
         default: ""
@@ -65,7 +75,7 @@ jobs:
         run: |
           set -e
           sudo apt-get update
-          sudo apt-get install -y fakeroot zstd zip unzip curl lz4 tar \
+          sudo apt-get install -y fakeroot zstd zip unzip curl lz4 tar file \
               openjdk-17-jdk-headless e2fsprogs android-sdk-libsparse-utils \
               build-essential pkg-config libssl-dev
           if [ "${{ inputs.filesystem }}" = "erofs" ]; then
@@ -95,7 +105,7 @@ jobs:
         run: |
           set -e
           git clone --depth 1 https://github.com/topjohnwu/samloader-rs.git /tmp/samloader-rs
-          cargo install --path /tmp/samloader-rs --locked
+          cargo install --path /tmp/samloader-rs --package samloader --locked
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           samloader --version || true
 
@@ -104,22 +114,37 @@ jobs:
           DONOR_SUPER_URL: ${{ secrets.DONOR_SUPER_URL }}
           STOCK_A04_SUPER_URL: ${{ secrets.STOCK_A04_SUPER_URL }}
           STOCK_A04E_VENDOR_URL: ${{ secrets.STOCK_A04E_VENDOR_URL }}
+          DONOR_MODEL: ${{ inputs.donor_model }}
+          DONOR_CSC: ${{ inputs.donor_csc }}
           A04_CSC: ${{ inputs.a04_csc }}
-          A04_IMEI: ${{ inputs.a04_imei }}
+          FW_IMEI: ${{ inputs.fw_imei }}
         run: |
           set -e
           mkdir -p donor stock/target/a04 stock/target/a04e /tmp/fw_work
+
+          fetch_with_samloader() {
+            local model="$1"
+            local csc="$2"
+            local work_dir="$3"
+            mkdir -p "$work_dir"
+            echo "Fetching latest firmware for $model ($csc) via samloader..."
+            if [ -n "$FW_IMEI" ]; then
+              FW_VER=$(samloader -m "$model" -r "$csc" -i "$FW_IMEI" checkupdate)
+              samloader -m "$model" -r "$csc" -i "$FW_IMEI" download -v "$FW_VER" -O "$work_dir"
+            else
+              FW_VER=$(samloader -m "$model" -r "$csc" checkupdate)
+              samloader -m "$model" -r "$csc" download -v "$FW_VER" -O "$work_dir"
+            fi
+          }
 
           extract_super_from_tar_dir() {
             local work_dir="$1"
             local out_img="$2"
 
-            # فك ضغط أي ملفات zip إن وجدت
             for z in "$work_dir"/*.zip; do
               [ -f "$z" ] && unzip -qo "$z" -d "$work_dir" && rm -f "$z"
             done
 
-            # البحث عن ملف AP_*.tar.md5 أو AP_*.tar
             local ap_file
             ap_file=$(find "$work_dir" -maxdepth 2 -name "AP_*.tar*" | head -n 1)
             if [ -z "$ap_file" ]; then
@@ -134,7 +159,6 @@ jobs:
             tar -xf "$ap_clean" -C "$work_dir/ap_extracted"
             rm -f "$ap_file" "$ap_clean"
 
-            # استخراج super.img أو super.img.lz4 أو أجزاء super.img.*
             local lz4_super
             lz4_super=$(find "$work_dir/ap_extracted" -name "super.img.lz4" | head -n 1)
             local raw_super
@@ -146,7 +170,6 @@ jobs:
             elif [ -n "$raw_super" ]; then
               cp "$raw_super" "$tmp_super"
             else
-              # في حال كان super مقسماً إلى أجزاء
               local parts
               parts=$(find "$work_dir/ap_extracted" -name "super.img.*" ! -name "*.lz4" | sort)
               if [ -n "$parts" ]; then
@@ -158,7 +181,6 @@ jobs:
               fi
             fi
 
-            # تحويل من sparse إلى raw إذا كانت الصورة sparse
             if file "$tmp_super" | grep -qi "Android sparse image"; then
               simg2img "$tmp_super" "$out_img"
             else
@@ -168,35 +190,27 @@ jobs:
             rm -rf "$work_dir/ap_extracted"
           }
 
-          # 1) Donor super.img
+          # 1) Donor super.img (A05s -> system, system_ext, product)
           if [ -n "$DONOR_SUPER_URL" ]; then
             curl -L --fail -o donor/super.img "$DONOR_SUPER_URL"
           else
-            echo "ERROR: DONOR_SUPER_URL secret is missing (required by run.sh)."
-            exit 1
+            fetch_with_samloader "${DONOR_MODEL:-SM-A057F}" "${DONOR_CSC:-INS}" "/tmp/fw_work/donor"
+            extract_super_from_tar_dir "/tmp/fw_work/donor" "donor/super.img"
+            rm -rf /tmp/fw_work/donor
           fi
 
-          # 2) Stock A04 super.img via samloader (or fallback URL if set)
+          # 2) Stock A04 super.img (A04 -> vendor, odm, kernel/boot.img)
           if [ "${{ inputs.device }}" = "a04" ] || [ "${{ inputs.device }}" = "all" ]; then
             if [ -n "$STOCK_A04_SUPER_URL" ]; then
               curl -L --fail -o stock/target/a04/super.img "$STOCK_A04_SUPER_URL"
             else
-              CSC="${A04_CSC:-INS}"
-              mkdir -p /tmp/fw_work/a04
-              echo "Fetching latest firmware for SM-A045F ($CSC) via samloader..."
-              if [ -n "$A04_IMEI" ]; then
-                FW_VER=$(samloader -m SM-A045F -r "$CSC" -i "$A04_IMEI" checkupdate)
-                samloader -m SM-A045F -r "$CSC" -i "$A04_IMEI" download -v "$FW_VER" -O /tmp/fw_work/a04
-              else
-                FW_VER=$(samloader -m SM-A045F -r "$CSC" checkupdate)
-                samloader -m SM-A045F -r "$CSC" download -v "$FW_VER" -O /tmp/fw_work/a04
-              fi
+              fetch_with_samloader "SM-A045F" "${A04_CSC:-INS}" "/tmp/fw_work/a04"
               extract_super_from_tar_dir "/tmp/fw_work/a04" "stock/target/a04/super.img"
               rm -rf /tmp/fw_work/a04
             fi
           fi
 
-          # 3) Stock A04e vendor.img (if needed)
+          # 3) Stock A04e vendor.img (A04e -> vendor, odm, kernel/boot.img)
           if [ "${{ inputs.device }}" = "a04e" ] || [ "${{ inputs.device }}" = "all" ]; then
             if [ -n "$STOCK_A04E_VENDOR_URL" ]; then
               curl -L --fail -o stock/target/a04e/vendor.img "$STOCK_A04E_VENDOR_URL"
