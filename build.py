@@ -256,7 +256,14 @@ def apply_overlay(port: Path) -> None:
     engine = TOOLS / "apply_patches.py"
     if not engine.is_file():
         die(f"missing patch engine: {engine}")
-    run([sys.executable, engine, str(port), str(PATCH)])
+    try:
+        run([sys.executable, engine, str(port), str(PATCH)])
+    except subprocess.CalledProcessError:
+        rej_files = list(port.rglob("*.rej"))
+        for rej in rej_files:
+            log(f"--- REJECTED: {rej} ---")
+            print(rej.read_text(errors="replace"), flush=True)
+        die("patch application failed; check .rej details above")
 
 
 def set_prop(bp: Path, key: str, value: str) -> None:
