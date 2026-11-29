@@ -1,5 +1,5 @@
 #!/sbin/sh
-# One UI 7 (A15) port for Galaxy A04 - recovery flasher
+# One UI 7 (A15) port for Galaxy A04 - recovery flasher (ext4 only)
 
 OUTFD="$2"
 ZIP="$3"
@@ -50,15 +50,28 @@ if [ "$DEV" != "$EXPECTED_DEVICE" ] && [ "$MODEL" != "$EXPECTED_MODEL" ]; then
 fi
 [ -b /dev/block/by-name/boot ]                          || die "boot partition not found."
 [ -b /dev/block/mapper/system ]                         || die "system mapper not found."
-ok "$BRAND / dynamic partitions detected"
+ok "$BRAND / dynamic partitions detected (ext4 mode)"
+
+# --- helper: verify ext4 magic (0xEF53 at offset 0x438 / 1080) ----------
+is_ext4_img() {
+  img="$1"
+  # Extract 2 bytes at offset 1080 (0x438) little-endian: 0x53 then 0xEF
+  magic="$(unzip -p "$ZIP" "$img" 2>/dev/null | dd bs=1 skip=1080 count=2 2>/dev/null | od -tx1 -An 2>/dev/null | tr -d ' \n')"
+  [ "$magic" = "53ef" ]
+}
 
 # --- helper: stream one image from the zip into a block device -----------
 flash_img() {
-  img="$1"; dev="$2"; label="$3"
+  img="$1"; dev="$2"; label="$3"; fs_type="$4"
   [ -b "$dev" ] || die "$label: target $dev missing"
 
   size=$(unzip -l "$ZIP" "$img" 2>/dev/null | awk -v f="$img" '$4==f {print $1; exit}')
   [ -n "$size" ] || die "$label: $img not found inside the zip"
+
+  if [ "$fs_type" = "ext4" ]; then
+    is_ext4_img "$img" || die "$label: $img is not a valid ext4 image (EROFS/other not allowed)."
+  fi
+
   avail=$(blockdev --getsize64 "$dev" 2>/dev/null)
   if [ -n "$avail" ] && [ "$size" -gt "$avail" ]; then
     die "$label: image ($size bytes) does not fit the partition ($avail bytes).
@@ -72,21 +85,19 @@ flash_img() {
   ok "$label written"
 }
 
-# --- flash logical partitions (system lives in super; never flash super) --
-flash_img odm.img        /dev/block/mapper/odm         "ODM"
-flash_img vendor.img     /dev/block/mapper/vendor      "Vendor"
-flash_img product.img    /dev/block/mapper/product     "Product"
-flash_img system_ext.img /dev/block/mapper/system_ext  "System Ext"
-flash_img system.img     /dev/block/mapper/system      "System"
+# --- flash logical partitions (ext4 only) --------------------------------
+flash_img odm.img        /dev/block/mapper/odm         "ODM"        "ext4"
+flash_img vendor.img     /dev/block/mapper/vendor      "Vendor"     "ext4"
+flash_img product.img    /dev/block/mapper/product     "Product"    "ext4"
+flash_img system_ext.img /dev/block/mapper/system_ext  "System Ext" "ext4"
+flash_img system.img     /dev/block/mapper/system      "System"     "ext4"
 
 # --- boot + AVB (physical partitions) -------------------------------------
-flash_img boot.img       /dev/block/by-name/boot       "Boot"
-# patched vbmeta: flags=3 (verity/verification disabled) - required for the
-# unsigned EROFS images, otherwise first-stage init aborts with
-# "verity: Hash device is too small" and /system never mounts.
-flash_img vbmeta.img        /dev/block/by-name/vbmeta        "VBMeta"
-flash_img vbmeta_system.img /dev/block/by-name/vbmeta_system "VBMeta System"
-
+flash_img boot.img          /dev/block/by-name/boot          "Boot"          "raw"
+# patched vbmeta: flags=3 (verity/verification disabled) - required for
+# modified/ext4 images, otherwise first-stage init may fail verification.
+flash_img vbmeta.img        /dev/block/by-name/vbmeta        "VBMeta"        "raw"
+flash_img vbmeta_system.img /dev/block/by-name/vbmeta_system "VBMeta System" "raw"
 
 # --- optional custom boot logo (up_param) ---------------------------------
 if [ -e "$ZIP" ] && unzip -l "$ZIP" up_param.img >/dev/null 2>&1; then
@@ -108,7 +119,7 @@ if [ -e "$ZIP" ] && unzip -l "$ZIP" up_param.img >/dev/null 2>&1; then
     i=$((i+1))
   done
   if [ "$KEY" = "up" ]; then
-    flash_img up_param.img /dev/block/by-name/up_param "Boot logo"
+    flash_img up_param.img /dev/block/by-name/up_param "Boot logo" "raw"
   else
     ui_print "   keeping the current boot logo"
   fi
