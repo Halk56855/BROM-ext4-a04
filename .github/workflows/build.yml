@@ -107,7 +107,8 @@ jobs:
           git clone --depth 1 https://github.com/topjohnwu/samloader-rs.git /tmp/samloader-rs
           cargo install --path /tmp/samloader-rs/samloader --locked || cargo install --path /tmp/samloader-rs --workspace --locked
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          samloader --version || true
+          samloader --help || true
+          samloader download --help || true
 
       - name: Download firmware and prepare supers
         env:
@@ -128,13 +129,16 @@ jobs:
             local work_dir="$3"
             mkdir -p "$work_dir"
             echo "Fetching latest firmware for $model ($csc) via samloader..."
-            if [ -n "$FW_IMEI" ]; then
-              FW_VER=$(samloader -m "$model" -r "$csc" -i "$FW_IMEI" checkupdate)
-              samloader -m "$model" -r "$csc" -i "$FW_IMEI" download -v "$FW_VER" -O "$work_dir"
-            else
-              FW_VER=$(samloader -m "$model" -r "$csc" checkupdate)
-              samloader -m "$model" -r "$csc" download -v "$FW_VER" -O "$work_dir"
-            fi
+            samloader check-update --model "$model" --region "$csc" || true
+            (
+              cd "$work_dir"
+              if [ -n "$FW_IMEI" ]; then
+                samloader download --model "$model" --region "$csc" --imei "$FW_IMEI" || \
+                  samloader download --model "$model" --region "$csc"
+              else
+                samloader download --model "$model" --region "$csc"
+              fi
+            )
           }
 
           extract_super_from_tar_dir() {
