@@ -31,7 +31,8 @@ KEY_ALIAS = os.environ.get("BROM_KEYSTORE_ALIAS", "ps")
 KEY_PASS = os.environ.get("BROM_KEYSTORE_PASS", "android")
 
 
-def log(m): print(f"[patch] {m}", flush=True)
+def log(m):
+    print(f"[patch] {m}", flush=True)
 
 
 def replace_zip(archive: Path, patch_dir: Path, key: dict) -> None:
@@ -39,7 +40,11 @@ def replace_zip(archive: Path, patch_dir: Path, key: dict) -> None:
     delete = []
     df = patch_dir / "delete.txt"
     if df.is_file():
-        delete = [x.strip() for x in df.read_text().splitlines() if x.strip() and not x.startswith("#")]
+        delete = [
+            x.strip()
+            for x in df.read_text().splitlines()
+            if x.strip() and not x.startswith("#")
+        ]
 
     changed = {}
     if members_dir.is_dir():
@@ -71,20 +76,36 @@ def replace_zip(archive: Path, patch_dir: Path, key: dict) -> None:
             zi.external_attr = 0o644 << 16
             dst.writestr(zi, data)
     finally:
-        src.close(); dst.close()
+        src.close()
+        dst.close()
     tmp.replace(archive)
 
     if (patch_dir / "sign").is_file() or key.get("resign_all"):
         if archive.suffix == ".apk":
             signed = archive.with_suffix(".aligned.apk")
-            subprocess.run(["zipalign", "-p", "-f", "4", str(archive), str(signed)], check=True)
+            subprocess.run(
+                ["zipalign", "-p", "-f", "4", str(archive), str(signed)],
+                check=True,
+            )
             signed.replace(archive)
-            subprocess.run(["apksigner", "sign",
-                            "--ks", key["ks"], "--ks-key-alias", key["alias"],
-                            "--ks-pass", f"pass:{key['pass']}",
-                            "--key-pass", f"pass:{key['pass']}",
-                            "--v4-signing-enabled", "false",
-                            str(archive)], check=True)
+            subprocess.run(
+                [
+                    "apksigner",
+                    "sign",
+                    "--ks",
+                    key["ks"],
+                    "--ks-key-alias",
+                    key["alias"],
+                    "--ks-pass",
+                    f"pass:{key['pass']}",
+                    "--key-pass",
+                    f"pass:{key['pass']}",
+                    "--v4-signing-enabled",
+                    "false",
+                    str(archive),
+                ],
+                check=True,
+            )
             for old in archive.parent.glob(archive.name + ".idsig"):
                 old.unlink()
             log(f"signed {archive}")
@@ -100,8 +121,8 @@ def apply_edits(port: Path, patches: Path) -> None:
     if not edir.is_dir():
         return
     count = 0
-    specs=[x for x in sorted(edir.rglob("*")) if x.is_file()]
-    total=len(specs)
+    specs = [x for x in sorted(edir.rglob("*")) if x.is_file()]
+    total = len(specs)
     for n, spec in enumerate(specs):
         rel = spec.relative_to(edir)
         print(f"[patch]   edit [{n+1}/{total}] {rel}", flush=True)
@@ -117,7 +138,17 @@ def apply_edits(port: Path, patches: Path) -> None:
             if not target.is_file():
                 log(f"skip patch (missing target): {rel.with_suffix('')}")
                 continue
-            subprocess.run(["patch", "-s", "-p0", "-i", str(spec), str(target)], check=True)
+            try:
+                subprocess.run(
+                    ["patch", "-s", "-p0", "-F", "3", "-i", str(spec), str(target)],
+                    check=True,
+                )
+            except subprocess.CalledProcessError:
+                rej = Path(str(target) + ".rej")
+                if rej.is_file():
+                    log(f"REJECTED hunk in {rej}:")
+                    print(rej.read_text(errors="replace"), flush=True)
+                raise
             count += 1
     log(f"applied {count} text edits")
 
@@ -141,32 +172,48 @@ def apply(port: Path, patches: Path, resign_all: bool) -> None:
                 continue
             t = port / line
             if t.is_dir() and not t.is_symlink():
-                shutil.rmtree(t); n += 1
+                shutil.rmtree(t)
+                n += 1
             elif t.exists() or t.is_symlink():
-                t.unlink(); n += 1
+                t.unlink()
+                n += 1
         log(f"removed {n} paths")
 
     gfile = patches / "deletions_glob.txt"
     if gfile.is_file():
         import fnmatch
-        pats = [l.strip() for l in gfile.read_text().splitlines() if l.strip() and not l.startswith("#")]
+
+        pats = [
+            l.strip()
+            for l in gfile.read_text().splitlines()
+            if l.strip() and not l.startswith("#")
+        ]
         g = 0
         for p in sorted(port.rglob("*"), key=lambda x: -len(x.parts)):
             rel = p.relative_to(port).as_posix()
             if any(fnmatch.fnmatch(rel, pat) for pat in pats):
-                if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
-                elif p.exists() or p.is_symlink(): p.unlink()
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                elif p.exists() or p.is_symlink():
+                    p.unlink()
                 g += 1
         log(f"glob deletions: {g}")
 
     zdir = patches / "zip"
-    key = {"ks": str(DEFAULT_KS), "alias": KEY_ALIAS, "pass": KEY_PASS, "resign_all": resign_all}
+    key = {
+        "ks": str(DEFAULT_KS),
+        "alias": KEY_ALIAS,
+        "pass": KEY_PASS,
+        "resign_all": resign_all,
+    }
     if zdir.is_dir():
-        allz=[x for x in sorted(zdir.rglob("*")) if x.is_dir()]
-        nzip=len(allz)
+        allz = [
+            x
+            for x in sorted(zdir.rglob("*"))
+            if x.is_dir() and x.suffix in (".apk", ".jar")
+        ]
+        nzip = len(allz)
         for idx, pdir in enumerate(allz, 1):
-            if not pdir.is_dir():
-                continue
             rel = pdir.relative_to(zdir)
             archive = port / rel
             if not archive.is_file():
@@ -177,10 +224,14 @@ def apply(port: Path, patches: Path, resign_all: bool) -> None:
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("port")
     ap.add_argument("patches", nargs="?", default="patches")
-    ap.add_argument("--resign-all", action="store_true", help="re-sign every patched apk")
+    ap.add_argument(
+        "--resign-all", action="store_true", help="re-sign every patched apk"
+    )
     a = ap.parse_args()
     apply(Path(a.port).resolve(), Path(a.patches).resolve(), a.resign_all)
 
