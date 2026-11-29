@@ -128,11 +128,7 @@ def configure(device: str) -> None:
 
 
 def check_inputs() -> None:
-    # Each source is a single image; the build extracts the rest itself.
     required = [DONOR / "super.img"]
-    # stock: super.img for dynamic-partition targets, or vendor.img for the
-    # a04e (its stock ships a standalone F2FS vendor).  boot + AVB come from
-    # the patched images in patches/ (committed to the repo), not from stock.
     required += [STOCK / "super.img"] if META["super"] else [STOCK / "vendor.img"]
     required += [PATCH / "vbmeta.img", PATCH / "vbmeta_system.img", PATCH / "boot.img"]
     missing = [str(p) for p in required if not p.is_file()]
@@ -163,7 +159,6 @@ def extract_f2fs(img: Path, dest: Path) -> None:
 
 
 def unpack(force: bool) -> None:
-    # donor system tree is shared between devices; a04e can reuse a04's
     if not (TMP / "donor").is_dir() or force:
         if DEVICE != "a04" and not force and (TMP_ROOT / "a04" / "donor").is_dir():
             (TMP / "donor").symlink_to(TMP_ROOT / "a04" / "donor")
@@ -201,7 +196,6 @@ def unpack(force: bool) -> None:
             log(f"stock unpacked -> {stock}")
         return
 
-    # a04e: vendor from its own image, odm from the a04 stock tree
     stock.mkdir(parents=True, exist_ok=True)
     vendor_tree = stock / "vendor"
     if force and (vendor_tree.exists() or vendor_tree.is_symlink()):
@@ -209,7 +203,7 @@ def unpack(force: bool) -> None:
     if not vendor_tree.is_dir():
         vendor_img = STOCK / "vendor.img"
         magic = _magic(vendor_img)
-        if magic == b"\x10\x20\xf5\xf2":  # F2FS 0xF2F52010 little-endian
+        if magic == b"\x10\x20\xf5\xf2":
             extract_f2fs(vendor_img, vendor_tree)
         else:
             vendor_tree.mkdir(parents=True, exist_ok=True)
@@ -326,9 +320,6 @@ def apply_device(port: Path) -> None:
                               "ro.product.manufacturer": "samsung", "ro.product.model": model,
                               "ro.product.name": name}[key])
     set_prop(sysbp, "ro.build.product", dev)
-    # PowerVR cannot sample RGB_565 EGLImages, so 16-bit task snapshots come
-    # back as a null Bitmap and Recents shows black cards. Samsung's
-    # PersistInfoProvider honours this property to capture 32-bit instead.
     set_prop(sysbp, "persist.disable.low.snapshot.memory", "true")
     for part in ("vendor", "odm"):
         set_prop(port / f"{part}/build.prop", "ro.product.board", dev)
@@ -345,12 +336,6 @@ def apply_device(port: Path) -> None:
 
 
 def fix_xml_prolog(port: Path) -> None:
-    """Make `<?xml` the first bytes of vendor XML configs.
-
-    A comment placed before the XML declaration is a parse error, and Android
-    silently drops the whole file - which is how the codec list once lost every
-    video decoder. Strip anything ahead of the declaration.
-    """
     root = port / "vendor" / "etc"
     if not root.is_dir():
         return
@@ -402,15 +387,12 @@ def tweaks(port: Path) -> None:
             "    start brom_debloat\n")
         initrc.write_text(text.rstrip("\n") + "\n" + block)
 
-    # PIF: Play Integrity / Photos spoofing hook in framework.jar is a no-op
-    # unless this property is set to 1 (BROM Settings toggles it at runtime).
     bp0 = port / "system/system/build.prop"
     if bp0.is_file() and "persist.sys.brom.spoof" not in bp0.read_text(errors="replace"):
         bp0.write_text(bp0.read_text(errors="replace").rstrip("\n")
                        + "\npersist.sys.brom.spoof=1\n")
         log("pif prop default set")
 
-    # One UI blur: SurfaceFlinger background blur + launcher app-launch blur
     bp = port / "system/system/build.prop"
     if bp.is_file():
         props = bp.read_text(errors="replace")
@@ -502,12 +484,71 @@ def stamp_build(port: Path) -> None:
     log(f"build stamp: {stamp}")
 
 
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root, dirs, files in os.walk(path):
+        for name in files + dirs:
+            fp = Path(root) / name
+            try:
+                if fp.is_symlink():
+                    total += len(os.readlink(fp)) + 64
+                elif fp.is_file():
+                    total += fp.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _make_ext4_from_dir(src_dir: Path, out_img: Path, label: str) -> None:
+    raw_bytes = _dir_size_bytes(src_dir)
+    # Add ~25% headroom + metadata blocks and align to 4K blocks
+    size_bytes = max(32 * 1024 * 1024, int(raw_bytes * 1.25) + 16 * 1024 * 1024)
+    size_bytes = ((size_bytes + 4095) // 4096) * 4096
+    blocks = size_bytes // 4096
+    out_img.parent.mkdir(parents=True, exist_ok=True)
+    if out_img.exists():
+        out_img.unlink()
+    run([
+        "mkfs.ext4",
+        "-F",
+        "-L", label[:16],
+        "-b", "4096",
+        "-d", str(src_dir),
+        str(out_img),
+        str(blocks),
+    ])
+
+
+def _convert_all_to_ext4(port: Path, images: Path) -> None:
+    log("converting partition images to ext4")
+    for part in ("system", "system_ext", "product", "vendor", "odm"):
+        src_dir = port / part
+        out_img = images / f"{part}.img"
+        if src_dir.is_dir():
+            _make_ext4_from_dir(src_dir, out_img, part)
+            log(f"ext4 image built: {out_img} ({out_img.stat().st_size:,} bytes)")
+
+
 def build_images(port: Path) -> Path:
     images = OUT / "images"
     if images.exists():
         shutil.rmtree(images)
     images.mkdir(parents=True)
-    run(["fakeroot", sys.executable, TOOLS / "build_images.py", port, images])
+
+    fs_type = (os.environ.get("FS_TYPE") or os.environ.get("TARGET_FS") or "ext4").strip().lower()
+    env = os.environ.copy()
+    env["FS_TYPE"] = fs_type
+    env["TARGET_FS"] = fs_type
+
+    if fs_type == "ext4":
+        _convert_all_to_ext4(port, images)
+    else:
+        try:
+            run(["fakeroot", sys.executable, TOOLS / "build_images.py", port, images], env=env)
+        except subprocess.CalledProcessError:
+            log("EROFS build failed; falling back to ext4 images")
+            _convert_all_to_ext4(port, images)
+
     for name in ("vendor", "system_ext", "odm"):
         if name == "vendor" and DEVICE != "a04":
             continue
@@ -515,12 +556,14 @@ def build_images(port: Path) -> Path:
         if pinned.is_file():
             shutil.copy2(pinned, images / f"{name}.img")
             log(f"{name}.img pinned from {pinned} ({pinned.stat().st_size:,} bytes)")
+
     boot_src = PATCH / "boot.img"
     if not boot_src.is_file():
         boot_src = STOCK / "boot.img"
         log("WARNING: target boot.img missing, using stock boot.img")
     shutil.copy2(boot_src, OUT / "boot.img")
     log(f"boot.img taken from {boot_src}")
+
     for avb in ("vbmeta.img", "vbmeta_system.img"):
         src = PATCH / avb
         if not src.is_file():
@@ -602,7 +645,7 @@ def build_one(args) -> None:
             step("re-signing all APKs"); run([sys.executable, TOOLS / "resign.py", str(PORT)]); step_done()
         tweaks(PORT)
         stamp_build(PORT)
-        step("building EROFS images"); build_images(PORT); step_done()
+        step("building ext4 images"); build_images(PORT); step_done()
         step("writing checksums"); write_sums(); step_done()
         if args.zip:
             step("packaging flashable zip"); package_zip(); step_done()
@@ -621,7 +664,7 @@ def build_one(args) -> None:
     step("tweaks (device props, debloat hook)"); tweaks(port); step_done()
     stamp_build(port)
     step("verifying port tree"); verify(port); step_done()
-    step("building EROFS images"); build_images(port); step_done()
+    step("building ext4 images"); build_images(port); step_done()
     step("writing checksums"); write_sums(); step_done()
     if args.zip:
         step("packaging flashable zip"); package_zip(); step_done()
